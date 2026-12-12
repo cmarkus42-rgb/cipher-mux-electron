@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.14.6] — 2026-12-12
+
 ### Security
 - **git startet keine Programme mehr, die ein Projekt in seiner eigenen `.git/config` nennt.** Local Factory und
   Notizen riefen git ungeschützt auf; in einem präparierten Projektordner (entpacktes Archiv, geteilter Ordner)
