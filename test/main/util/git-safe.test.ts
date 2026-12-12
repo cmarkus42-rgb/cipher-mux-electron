@@ -151,6 +151,40 @@ describe('git-safe: die Konfiguration eines Projekts startet nichts', () => {
     assert.match(await headCommit(p.repo), /^[0-9a-f]{40}/)
   })
 
+  for (const [name, schluessel] of [['diff.external', 'diff.external'], ['textconv', 'diff.q.textconv']] as const) {
+    it(`Vergleich im Submodul auf Wunsch des Hauptprojekts: ${name}`, async () => {
+      const p = projekt()
+      const sub = mitSubmodul(p)
+      const base = await headCommit(p.repo)
+      fs.writeFileSync(path.join(p.repo, 'sub', 's.txt'), 'x\n')
+      sub('-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-qam', 's2')
+      p.git('commit', '-qam', 'sub2')
+      const info = path.join(sub('rev-parse', '--absolute-git-dir'), 'info')
+      fs.mkdirSync(info, { recursive: true })
+      fs.writeFileSync(path.join(info, 'attributes'), '*.txt diff=q\n')
+      sub('config', schluessel, `touch "${p.spur}"; cat`)
+      p.git('config', 'diff.submodule', 'diff')
+      try { p.git('diff', base) } catch { /* der Befehl der Falle darf scheitern */ }
+      assert.ok(fs.existsSync(p.spur), 'Gegenprobe: ohne Schutz läuft der Befehl')
+      for (const args of [['diff', base], ['log', '-p', '-1'], ['show', 'HEAD']]) {
+        fs.rmSync(p.spur, { force: true })
+        try { await probe(p.repo, args) } catch { /* anhalten ist erlaubt */ }
+        assert.ok(!fs.existsSync(p.spur), args.join(' '))
+      }
+    })
+  }
+
+  it('ein Submodul, das sich nicht prüfen lässt, hält den Aufruf an; ein nicht ausgechecktes stört nicht', async () => {
+    const p = projekt()
+    mitSubmodul(p)
+    const zeiger = path.join(p.repo, 'sub', '.git')
+    fs.writeFileSync(zeiger, 'gitdir: /gibt/es/nicht\n')
+    await assert.rejects(() => dirtyFiles(p.repo), /Submodul sub/)
+    p.git('submodule', 'deinit', '-f', 'sub')
+    assert.ok(!fs.existsSync(zeiger))
+    assert.deepEqual(await dirtyFiles(p.repo), ['unter/neu.txt'])
+  })
+
   it('eine Konfiguration, die sich nicht sicher lesen lässt, hält den Aufruf an', async () => {
     const p = projekt()
     const datei = path.join(p.repo, '.git', 'config')
@@ -210,7 +244,7 @@ describe('git-safe: die Konfiguration eines Projekts startet nichts', () => {
   })
 
   it('gitSafeArgs setzt die Schalter hinter den Unterbefehl und lässt andere Befehle in Ruhe', () => {
-    assert.deepEqual(gitSafeArgs(['-c', 'core.quotepath=off', 'diff', '--stat', 'a']), ['-c', 'core.quotepath=off', 'diff', '--no-ext-diff', '--no-textconv', '--stat', 'a'])
+    assert.deepEqual(gitSafeArgs(['-c', 'core.quotepath=off', 'diff', '--stat', 'a']), ['-c', 'core.quotepath=off', 'diff', '--no-ext-diff', '--no-textconv', '--submodule=short', '--stat', 'a'])
     assert.deepEqual(gitSafeArgs(['status', '--porcelain']), ['status', '--porcelain'])
   })
 })

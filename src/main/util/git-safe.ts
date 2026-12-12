@@ -11,6 +11,7 @@
  * gar nicht: Ein Fehler ist hier besser als ein halber Schutz.
  */
 import { execFile } from 'child_process'
+import * as fs from 'fs'
 import * as path from 'path'
 import { promisify } from 'util'
 import { getEnhancedPath } from './exec-util'
@@ -23,6 +24,9 @@ const FEST: readonly [string, string][] = [
   ['core.untrackedCache', 'false'],
   ['core.hooksPath', '/dev/null'],
   ['submodule.recurse', 'false'],
+  // Submodule nur als Commit-Zeile: Sonst startet git dort einen Vergleich mit deren eigenen Programmen.
+  ['diff.submodule', 'short'],
+  ['status.submoduleSummary', 'false'],
   // Keine Wartung im Hintergrund: Sie startet eigene Programme (`gc.recentObjectsHook`).
   ['maintenance.auto', 'false'],
   ['gc.auto', '0'],
@@ -140,18 +144,30 @@ function unterbefehl(args: readonly string[]): number {
   return i
 }
 
+/** Nennt der Eintrag ein Programm? Im Submodul zählen auch Vergleichsprogramme: Dort greifen keine Schalter. */
+function eigenesProgramm(e: Eintrag): boolean {
+  const { abschnitt, name } = zerlegt(e.schluessel)
+  return ersatz(e).length > 0 || (abschnitt === 'diff' && ['external', 'command', 'textconv'].includes(name))
+}
+
 /** Ein Submodul mit eigenen Programmen lässt sich von außen nicht entschärfen: Dann lieber gar nicht. */
 async function pruefeSubmodule(ordner: string, env: NodeJS.ProcessEnv, tiefe = 0): Promise<void> {
   if (tiefe > 10) throw new Error(`Submodule in ${ordner} sind zu tief verschachtelt`)
-  let stdout: string
+  let roh: Buffer
   try {
-    ({ stdout } = await execFileP('git', ['-C', ordner, 'ls-files', '-s', '-z', '--full-name', ':/'], { env, maxBuffer: 256 * 1024 * 1024 }))
+    ({ stdout: roh } = await execFileP('git', ['-C', ordner, 'ls-files', '-s', '-z', '--full-name', ':/'], { env, maxBuffer: 256 * 1024 * 1024, encoding: 'buffer' }))
   } catch (err) {
     // Außerhalb eines Repositorys gibt es keine Submodule; der eigentliche Aufruf meldet es.
     if (await istRepo(ordner, env)) throw err
     return
   }
-  const links = stdout.split('\0').filter((z) => z.startsWith('160000 ')).map((z) => z.slice(z.indexOf('\t') + 1))
+  // Als Bytefolge gelesen: Ein Pfad, der kein UTF-8 ist, zeigte sonst auf einen Ordner, den es nicht gibt.
+  const links = roh.toString('latin1').split('\0').filter((z) => z.startsWith('160000 ')).map((z) => {
+    const bytes = Buffer.from(z.slice(z.indexOf('\t') + 1), 'latin1')
+    const text = bytes.toString('utf-8')
+    if (!Buffer.from(text, 'utf-8').equals(bytes)) throw new Error(`Ein Submodul in ${ordner} hat einen Namen, der nicht als UTF-8 lesbar ist`)
+    return text
+  })
   if (!links.length) return
   const { stdout: oben } = await execFileP('git', ['-C', ordner, 'rev-parse', '--show-toplevel'], { env })
   const wurzel = oben.replace(/\n$/, '')
@@ -159,13 +175,23 @@ async function pruefeSubmodule(ordner: string, env: NodeJS.ProcessEnv, tiefe = 0
   const hier = await gitOrdner(ordner)
   for (const link of links) {
     const sub = path.join(wurzel, link)
-    // Nicht ausgecheckt: Dort läge kein eigenes Repository, und git sieht nicht hinein.
+    // Nicht ausgecheckt: Dort liegt kein eigenes Repository, und git sieht nicht hinein. Alles andere muss lesbar sein.
+    if (!liegtDort(path.join(sub, '.git'))) continue
     // Verglichen wird der Git-Ordner: Den Arbeitsordner kann das Submodul mit `core.worktree` fälschen.
     const dort = await gitOrdner(sub).catch(() => '')
-    if (!dort || dort === hier) continue
-    const fund = (await projektEintraege(sub)).find((e) => ersatz(e).length)
+    if (!dort || dort === hier) throw new Error(`Das Submodul ${link} lässt sich nicht prüfen. git läuft dort nicht.`)
+    const fund = (await projektEintraege(sub)).find(eigenesProgramm)
     if (fund) throw new Error(`Das Submodul ${link} nennt in seiner git-Konfiguration ein eigenes Programm (${fund.schluessel}). git läuft dort nicht.`)
     await pruefeSubmodule(sub, env, tiefe + 1)
+  }
+}
+
+/** Nur ein sicheres Nein zählt als Nein; jeder andere Fehler geht weiter nach oben. */
+function liegtDort(pfad: string): boolean {
+  try { fs.lstatSync(pfad); return true } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code
+    if (code === 'ENOENT' || code === 'ENOTDIR') return false
+    throw err
   }
 }
 
@@ -173,11 +199,11 @@ async function istRepo(ordner: string, env: NodeJS.ProcessEnv): Promise<boolean>
   try { await execFileP('git', ['-C', ordner, 'rev-parse', '--git-dir'], { env }); return true } catch { return false }
 }
 
-/** Argumente mit `--no-ext-diff --no-textconv` hinter dem Unterbefehl, wo es ihn betrifft. */
+/** Argumente mit `--no-ext-diff --no-textconv --submodule=short` hinter dem Unterbefehl, wo es ihn betrifft. */
 export function gitSafeArgs(args: readonly string[]): string[] {
   const i = unterbefehl(args)
   if (!MIT_VERGLEICH.has(args[i] ?? '')) return [...args]
-  return [...args.slice(0, i + 1), '--no-ext-diff', '--no-textconv', ...args.slice(i + 1)]
+  return [...args.slice(0, i + 1), '--no-ext-diff', '--no-textconv', '--submodule=short', ...args.slice(i + 1)]
 }
 
 /** Argumente und Umgebung für `git <args>` in `projekt`. Wirft, wenn sich der Aufruf nicht absichern lässt. */
