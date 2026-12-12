@@ -36,13 +36,13 @@ export function patchEnvPath(): void {
 export function runCommand(
   cmd: string,
   args: string[] = [],
-  opts: { timeout?: number; cwd?: string; trim?: boolean } = {},
+  opts: { timeout?: number; cwd?: string; trim?: boolean; env?: NodeJS.ProcessEnv } = {},
 ): Promise<string> {
   return new Promise((resolve, reject) => {
     execFile(cmd, args, {
       timeout: opts.timeout ?? 10_000,
       cwd: opts.cwd,
-      env: { ...process.env, PATH: getEnhancedPath() },
+      env: opts.env ?? { ...process.env, PATH: getEnhancedPath() },
     }, (err, stdout, stderr) => {
       if (err) {
         reject(new Error(`${cmd} failed: ${stderr || err.message}`))

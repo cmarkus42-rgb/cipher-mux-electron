@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+- **git startet keine Programme mehr, die ein Projekt in seiner eigenen `.git/config` nennt.** Local Factory und
+  Notizen riefen git ungeschützt auf; in einem präparierten Projektordner (entpacktes Archiv, geteilter Ordner)
+  lief dabei schon beim Nachsehen ein fremder Befehl: über `core.fsmonitor`, Filter, textconv, `gpg.program` oder
+  das Nachladen fehlender Objekte. Auch Hooks des Projekts laufen bei Commits der Local Factory nicht mehr, bisher
+  galt das nur für die Prüfungen davor (`--no-verify`). Einstellungen des Nutzers und Git LFS gelten weiter. Ein normales `git clone`
+  bringt eine solche Konfiguration nicht mit.
+
 ## [0.14.5] — 2026-11-03
 
 ### Changed

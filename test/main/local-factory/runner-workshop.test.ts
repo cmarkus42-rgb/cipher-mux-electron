@@ -265,8 +265,12 @@ describe('LocalFactoryRunner — Urteil: Reihenfolge und Rennen', () => {
     // Zweiter Auftrag mit eigenem, noch offenem Abnahmetest — dessen Commit in prepare ist das Fenster.
     fs.writeFileSync(path.join(repo, 'test', 'accept2.sh'), 'grep -q ok2 impl2.txt\n')
     const marker = path.join(os.tmpdir(), `lf-marker-${Date.now()}`)
-    const hook = path.join(repo, '.git', 'hooks', 'post-commit')
-    fs.writeFileSync(hook, `#!/bin/sh\ntouch ${marker}\nsleep 1\n`, { mode: 0o755 })
+    // Ein langsames git im Suchpfad statt eines post-commit-Hooks: Hooks des Projekts laufen nicht (git-safe).
+    const bin = fs.mkdtempSync(path.join(os.tmpdir(), 'lf-git-langsam-'))
+    const echt = execFileSync('/bin/sh', ['-c', 'command -v git'], { encoding: 'utf-8' }).trim()
+    fs.writeFileSync(path.join(bin, 'git'), `#!/bin/sh\n"${echt}" "$@"; rc=$?\nif [ "$1" = commit ]; then touch "${marker}"; sleep 1; fi\nexit $rc\n`, { mode: 0o755 })
+    const pfad = process.env.PATH
+    process.env.PATH = `${bin}:${pfad}`
     const p = r.dispatch({ ...args(), laufId: a.laufId, ziel: 'zwei', geschuetzteTests: ['test/accept2.sh'], testBefehl: 'grep -q ok2 impl2.txt' })
     for (let i = 0; i < 200 && !fs.existsSync(marker); i++) await new Promise(res => setTimeout(res, 25))
     try {
@@ -279,7 +283,7 @@ describe('LocalFactoryRunner — Urteil: Reihenfolge und Rennen', () => {
     assert.equal(lauf.haeppchen.find(h => h.nummer === 1)!.status, 'beurteilt')
     assert.equal((await r.judge(a.laufId, 1, { ergebnis: 'uebernommen', kategorie: 'ui' })).ok, false)
     assert.equal(rec.length, 1)
-    } finally { fs.rmSync(marker, { force: true }) }
+    } finally { process.env.PATH = pfad; fs.rmSync(marker, { force: true }); fs.rmSync(bin, { recursive: true, force: true }) }
   })
 })
 
