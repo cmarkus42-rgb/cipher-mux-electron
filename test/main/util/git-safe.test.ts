@@ -8,6 +8,11 @@ import { dirtyFiles, hinzugefuegteZeilen, savePatch, commitAll, headCommit, chan
 import { git as probe } from '../../../src/main/notes/git-probe'
 import { gitSafe, gitSafeArgs } from '../../../src/main/util/git-safe'
 
+// Nur die Konfiguration der Projekte zählt: Ein systemweit eingerichtetes Git LFS (wie auf den Rechnern der CI) riefe
+// das nachgestellte sonst über ein Protokoll auf, das es nicht spricht, und git wartete ewig.
+process.env.GIT_CONFIG_NOSYSTEM = '1'
+process.env.GIT_CONFIG_GLOBAL = '/dev/null'
+
 /** Ein Projekt, dessen eigene Konfiguration beim Nachsehen einen Befehl starten will: Er legte `spur` an. */
 const ordner: string[] = []
 function projekt(): { repo: string; spur: string; git: (...a: string[]) => string; attribute: (z: string) => void } {

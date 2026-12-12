@@ -19,6 +19,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   davor (`--no-verify`).
 - Nennt ein Submodul eigene Programme oder ist die Konfiguration nicht sicher lesbar, hält der Aufruf mit einer
   Meldung an. Local Factory und Notizen brauchen dafür git ab 2.26.
+- Abhängigkeiten aktualisiert: `cross-spawn`, `hono`, `@hono/node-server`, `i18next`.
 
 ## [0.14.5] — 2026-11-03
 
