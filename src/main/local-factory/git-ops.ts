@@ -4,7 +4,7 @@ import * as crypto from 'crypto'
 import { spawn, execFile } from 'child_process'
 import { promisify } from 'util'
 import { runCommand, getEnhancedPath } from '../util/exec-util'
-import { gitSafeArgs, gitSafeEnv } from '../util/git-safe'
+import { gitSafe } from '../util/git-safe'
 
 /**
  * git und Shell für den Läufer. Alles, was der Gate prüft, kommt von hier —
@@ -60,8 +60,10 @@ export function toRepoRelative(projekt: string, p: string): string {
   return rel.replace(/^\.\//, '')
 }
 
-const git = async (projekt: string, args: string[]): Promise<string> =>
-  runCommand('git', gitSafeArgs(args), { cwd: projekt, timeout: 30_000, env: await gitSafeEnv(projekt) })
+const git = async (projekt: string, args: string[]): Promise<string> => {
+  const g = await gitSafe(projekt, args)
+  return runCommand('git', g.args, { cwd: projekt, timeout: 30_000, env: g.env })
+}
 
 const execFileP = promisify(execFile)
 
@@ -90,12 +92,13 @@ const eintragsPfade = (ausnahmen: readonly string[]): string[] =>
 
 /** Ignoriert git den Pfad schon über .gitignore & Co.? rc 0 = ja, 1 = nein, sonst Fehler. */
 async function gitIgnoriert(projekt: string, pfad: string): Promise<boolean> {
+  const g = await gitSafe(projekt, ['check-ignore', '-q', '--', pfad])
   try {
     // Mit Index, also ohne --no-index: eine getrackte Datei unter einem Ignoriermuster
     // gilt dann als nicht ignoriert und behält ihren Ausschluss — sonst nähme `add -A`
     // ihre Änderung mit. Einen Symlink beurteilt git in beiden Varianten als Datei
     // (Muster „node_modules/“ trifft ihn nicht, „node_modules“ schon).
-    await execFileP('git', ['check-ignore', '-q', '--', pfad], { cwd: projekt, env: await gitSafeEnv(projekt) })
+    await execFileP('git', g.args, { cwd: projekt, env: g.env })
     return true
   } catch (err) {
     if ((err as { code?: unknown }).code === 1) return false
@@ -218,10 +221,11 @@ async function patchSchreiben(projekt: string, base: string, patchFile: string, 
   // encoding 'buffer': der Patch wird roh geschrieben. Ein UTF-8-Umweg machte
   // aus jedem Nicht-UTF-8-Byte (Latin-1-Text) ein U+FFFD, und der Patch ließe
   // sich nicht mehr anwenden.
-  const { stdout } = await execFileP('git', gitSafeArgs(['diff', '--binary', base]), {
+  const g = await gitSafe(projekt, ['diff', '--binary', base])
+  const { stdout } = await execFileP('git', g.args, {
     cwd: projekt,
     maxBuffer: 256 * 1024 * 1024,
-    env: await gitSafeEnv(projekt),
+    env: g.env,
     encoding: 'buffer',
   })
   fs.mkdirSync(path.dirname(patchFile), { recursive: true })
@@ -242,11 +246,10 @@ export interface NeueZeile {
  */
 export async function hinzugefuegteZeilen(projekt: string, base: string, ausnahmen: readonly string[] = []): Promise<NeueZeile[]> {
   // --text/--no-textconv: Attribute des Repos (binary, diff=…) dürfen keine Zeilen verstecken.
-  const { stdout } = await execFileP('git', [...NO_QUOTE, 'diff', '-U0', '--no-renames', '--no-color', '--no-ext-diff', '--text', '--no-textconv',
+  const g = await gitSafe(projekt, [...NO_QUOTE, 'diff', '-U0', '--no-renames', '--no-color', '--no-ext-diff', '--text', '--no-textconv',
     // Feste Präfixe: diff.noprefix/mnemonicPrefix des Repos dürfen den Kopf nicht umformen.
-    '--src-prefix=a/', '--dst-prefix=b/', base], {
-    cwd: projekt, maxBuffer: 256 * 1024 * 1024, env: await gitSafeEnv(projekt),
-  })
+    '--src-prefix=a/', '--dst-prefix=b/', base])
+  const { stdout } = await execFileP('git', g.args, { cwd: projekt, maxBuffer: 256 * 1024 * 1024, env: g.env })
   const out: NeueZeile[] = []
   let datei: string | null = null
   let nr = 0

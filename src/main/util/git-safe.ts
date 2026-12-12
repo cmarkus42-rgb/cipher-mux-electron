@@ -2,95 +2,187 @@
  * git in einem Projekt aufrufen, ohne dass dessen Konfiguration Programme startet.
  *
  * `.git/config` gehört zum Projektordner und kommt mit einem entpackten Archiv oder einem geteilten Ordner von
- * fremder Hand. git startet daraus Programme schon beim Nachsehen: `core.fsmonitor` und Filter bei `status` und
- * `diff`, `diff.external` und textconv bei `diff`, das Programm des Remotes, wenn einem Teilklon ein Objekt
- * fehlt, gpg beim Commit. Diese Aufrufe brauchen nichts davon.
+ * fremder Hand. git startet daraus Programme schon beim Nachsehen: `core.fsmonitor`, Filter und eingetragene Hooks
+ * (`hook.<name>.command`) bei `status`, textconv bei `diff`, das Programm des Remotes, wenn einem Teilklon ein
+ * Objekt fehlt, gpg beim Commit. Diese Aufrufe brauchen nichts davon.
  *
- * Außer Kraft gesetzt wird nur, was das Projekt selbst festlegt. Was in der Konfiguration des Nutzers steht
- * (etwa Git LFS aus `git lfs install`), gilt weiter.
+ * Außer Kraft gesetzt wird, was das Projekt selbst festlegt; die Konfiguration des Nutzers gilt weiter, ebenso Git
+ * LFS. Lässt sich die Konfiguration nicht sicher lesen oder nennt ein Submodul eigene Programme, läuft der Aufruf
+ * gar nicht: Ein Fehler ist hier besser als ein halber Schutz.
  */
 import { execFile } from 'child_process'
+import * as path from 'path'
 import { promisify } from 'util'
 import { getEnhancedPath } from './exec-util'
 
 const execFileP = promisify(execFile)
 
+/** Gilt für jeden Aufruf. Reist auch in die git-Prozesse, die git für Submodule startet. */
+const FEST: readonly [string, string][] = [
+  ['core.fsmonitor', 'false'],
+  ['core.untrackedCache', 'false'],
+  ['core.hooksPath', '/dev/null'],
+  ['submodule.recurse', 'false'],
+  // Keine Wartung im Hintergrund: Sie startet eigene Programme (`gc.recentObjectsHook`).
+  ['maintenance.auto', 'false'],
+  ['gc.auto', '0'],
+]
+
 /** Die Filter, die `git lfs install --local` einträgt. Ohne sie landeten Inhalte statt Zeiger im Commit. */
-const LFS_FILTER = /^git-lfs (clean|smudge)( --skip)? -- %f$|^git-lfs filter-process( --skip)?$/
+const LFS_FILTER = /^(?:git-lfs (?:clean|smudge)(?: --skip)? -- %f|git-lfs filter-process(?: --skip)?)$/
 
-/** Welchen Wert ein Eintrag des Projekts stattdessen bekommt; `null`: Er startet nichts und bleibt. */
-function ersatz(schluessel: string, wert: string): string | null {
-  const k = schluessel.toLowerCase()
-  if (/^filter\..*\.(clean|smudge|process)$/.test(k)) return LFS_FILTER.test(wert) ? null : ''
-  if (/^gpg\.(.*\.)?program$/.test(k)) return k === 'gpg.ssh.program' ? 'ssh-keygen' : k === 'gpg.x509.program' ? 'gpgsm' : 'gpg'
-  if (k === 'gpg.ssh.defaultkeycommand') return ''
-  // Git LFS startet seinerseits Programme, die ein Projekt eintragen kann.
-  if (/^lfs\.(extension\..*\.(clean|smudge)|customtransfer\..*\.path|standalonetransferagent)$/.test(k)) return ''
-  return null
-}
+interface Eintrag { bereich: string; schluessel: string; wert: string }
 
-/** Einträge aus `git config -z --list`: Schlüssel, Zeilenumbruch, Wert; ein Schlüssel ohne Wert steht allein. */
-function eintraege(roh: string): [string, string][] {
-  return roh.split('\0').filter(Boolean).map((e) => {
-    const nl = e.indexOf('\n')
-    return nl < 0 ? [e, ''] : [e.slice(0, nl), e.slice(nl + 1)]
-  })
+/** `abschnitt.unter.abschnitt.name`: Der mittlere Teil darf Punkte, `=` und Steuerzeichen enthalten. */
+function zerlegt(schluessel: string): { abschnitt: string; unter: string | null; name: string } {
+  const a = schluessel.indexOf('.')
+  const b = schluessel.lastIndexOf('.')
+  return {
+    abschnitt: schluessel.slice(0, a).toLowerCase(),
+    unter: a === b ? null : schluessel.slice(a + 1, b),
+    name: schluessel.slice(b + 1).toLowerCase(),
+  }
 }
 
 /**
- * Umgebung für einen git-Aufruf in `projekt`. Die Werte reisen als Umgebung und nicht als `-c`: Ein Filtername
- * darf ein `=` enthalten, und `-c` trennte dort an der falschen Stelle.
+ * Womit ein Eintrag des Projekts überschrieben wird, wenn er ein Programm nennt; sonst nichts. Vergleichsprogramme
+ * (`diff.external`, textconv) fehlen hier, weil `gitSafeArgs` sie je Aufruf abschaltet.
  */
-export async function gitSafeEnv(projekt: string): Promise<NodeJS.ProcessEnv> {
-  const basis: NodeJS.ProcessEnv = {
+function ersatz({ schluessel, wert }: Eintrag): [string, string][] {
+  const { abschnitt, unter, name } = zerlegt(schluessel)
+  const leer: [string, string][] = [[schluessel, '']]
+  switch (abschnitt) {
+    case 'filter':
+      if (!['clean', 'smudge', 'process'].includes(name) || LFS_FILTER.test(wert)) return []
+      // Ein Pflichtfilter ohne Befehl wäre sonst ein Fehler.
+      return [[schluessel, ''], [`filter.${unter}.required`, 'false']]
+    case 'hook':
+      return unter === null ? [] : [[`hook.${unter}.enabled`, 'false']]
+    case 'gpg':
+      if (name === 'program') return [[schluessel, unter === 'ssh' ? 'ssh-keygen' : unter === 'x509' ? 'gpgsm' : 'gpg']]
+      return name === 'defaultkeycommand' ? leer : []
+    case 'core':
+      return ['sshcommand', 'askpass', 'gitproxy', 'alternaterefscommand', 'editor', 'pager'].includes(name) ? leer : []
+    case 'credential':
+      return name === 'helper' ? leer : []
+    case 'merge':
+      return name === 'driver' ? leer : []
+    case 'gc':
+      return name === 'recentobjectshook' ? leer : []
+    case 'lfs':
+      // Git LFS startet seinerseits Programme.
+      if (unter === null) return name === 'standalonetransferagent' ? leer : []
+      return ['clean', 'smudge', 'path', 'standalonetransferagent'].includes(name) ? leer : []
+    default:
+      return []
+  }
+}
+
+function grundumgebung(): NodeJS.ProcessEnv {
+  return {
     ...process.env,
     PATH: getEnhancedPath(),
     // Kein Transport: nichts nachladen, und die leere Liste geht jeder `protocol.*`-Angabe des Projekts vor.
     GIT_NO_LAZY_FETCH: '1',
     GIT_ALLOW_PROTOCOL: '',
     GIT_TERMINAL_PROMPT: '0',
+    // Nachsehen schreibt den Index nicht neu.
+    GIT_OPTIONAL_LOCKS: '0',
   }
-  const fest: [string, string][] = [
-    ['core.fsmonitor', 'false'],
-    ['core.untrackedCache', 'false'],
-    ['core.hooksPath', '/dev/null'],
-  ]
-  const lies = async (bereich: string): Promise<[string, string][]> => {
-    try {
-      // Lesen startet nichts. Beide Bereiche einzeln: `--show-scope` fehlt älteren Versionen.
-      const { stdout } = await execFileP('git', ['-C', projekt, 'config', bereich, '--includes', '-z', '--list'], { env: basis, maxBuffer: 4 * 1024 * 1024 })
-      return eintraege(stdout)
-    } catch {
-      return [] // kein Repository: Der eigentliche Aufruf meldet es.
-    }
-  }
-  for (const [schluessel, wert] of [...await lies('--local'), ...await lies('--worktree')]) {
-    const neu = ersatz(schluessel, wert)
-    if (neu === null) continue
-    fest.push([schluessel, neu])
-    // Ein Pflichtfilter ohne Befehl wäre sonst ein Fehler.
-    const filter = /^(filter\..*)\.(clean|smudge|process)$/i.exec(schluessel)
-    if (filter) fest.push([`${filter[1]}.required`, 'false'])
-  }
-  const vorhanden = Number(basis.GIT_CONFIG_COUNT) || 0
-  fest.forEach(([k, v], i) => {
-    basis[`GIT_CONFIG_KEY_${vorhanden + i}`] = k
-    basis[`GIT_CONFIG_VALUE_${vorhanden + i}`] = v
-  })
-  basis.GIT_CONFIG_COUNT = String(vorhanden + fest.length)
-  return basis
 }
 
-/** Befehle, die Vergleiche ausgeben können, nie mit den Vergleichsprogrammen des Projekts. */
-const MIT_VERGLEICH = new Set(['diff', 'show', 'log'])
+/** Umgebung mit Konfigurationswerten. Nicht als `-c`: Das trennte einen Schlüssel mit `=` an der falschen Stelle. */
+function mitWerten(basis: NodeJS.ProcessEnv, werte: readonly (readonly [string, string])[]): NodeJS.ProcessEnv {
+  const env = { ...basis }
+  const ab = Number(env.GIT_CONFIG_COUNT) || 0
+  werte.forEach(([k, v], i) => {
+    env[`GIT_CONFIG_KEY_${ab + i}`] = k
+    env[`GIT_CONFIG_VALUE_${ab + i}`] = v
+  })
+  env.GIT_CONFIG_COUNT = String(ab + werte.length)
+  return env
+}
 
 /**
- * Argumente mit `--no-ext-diff --no-textconv` hinter dem Unterbefehl, wo es ihn betrifft. Vorangestellte
- * `-c name=wert` bleiben stehen.
+ * Was das Projekt selbst festlegt, aus der wirksamen Konfiguration samt Einbindungen: Nur so gelten für
+ * `includeIf` dieselben Bedingungen wie beim eigentlichen Aufruf. Lesen startet kein Programm. Wirft, wenn git
+ * scheitert; außerhalb eines Repositorys ist die Liste leer.
  */
-export function gitSafeArgs(args: readonly string[]): string[] {
+async function projektEintraege(ordner: string): Promise<Eintrag[]> {
+  const { stdout } = await execFileP('git', ['-C', ordner, 'config', '--includes', '-z', '--show-scope', '--list'], {
+    env: grundumgebung(), maxBuffer: 16 * 1024 * 1024, timeout: 10_000, encoding: 'buffer',
+  })
+  const text = stdout.toString('utf-8')
+  // Node reicht Umgebungswerte nur als UTF-8 weiter. Andere Bytes träfen den Schlüssel nicht.
+  if (!Buffer.from(text, 'utf-8').equals(stdout)) throw new Error(`git-Konfiguration in ${ordner} ist nicht als UTF-8 lesbar`)
+  const teile = text.split('\0')
+  if (teile.pop() !== '' || teile.length % 2) throw new Error(`git-Konfiguration in ${ordner} ist nicht lesbar`)
+  const out: Eintrag[] = []
+  for (let i = 0; i < teile.length; i += 2) {
+    if (teile[i] !== 'local' && teile[i] !== 'worktree') continue
+    const e = teile[i + 1]
+    // Der erste Zeilenumbruch trennt: Im Schlüssel erlaubt git keinen.
+    const nl = e.indexOf('\n')
+    out.push({ bereich: teile[i], schluessel: nl < 0 ? e : e.slice(0, nl), wert: nl < 0 ? '' : e.slice(nl + 1) })
+  }
+  return out
+}
+
+/** Befehle, für die git in Submodulen nachsieht; es startet dort eigene Prozesse mit deren Konfiguration. */
+const SIEHT_IN_SUBMODULE = new Set(['status', 'diff', 'add', 'commit'])
+/** Befehle, die Vergleiche ausgeben können: nie mit den Vergleichsprogrammen des Projekts. */
+const MIT_VERGLEICH = new Set(['diff', 'show', 'log'])
+
+/** Stelle des Unterbefehls hinter vorangestellten `-c name=wert`. */
+function unterbefehl(args: readonly string[]): number {
   let i = 0
-  while (args[i] === '-c' || args[i] === '-C') i += 2
+  while (args[i] === '-c') i += 2
+  return i
+}
+
+/** Ein Submodul mit eigenen Programmen lässt sich von außen nicht entschärfen: Dann lieber gar nicht. */
+async function pruefeSubmodule(ordner: string, env: NodeJS.ProcessEnv, tiefe = 0): Promise<void> {
+  if (tiefe > 10) throw new Error(`Submodule in ${ordner} sind zu tief verschachtelt`)
+  let stdout: string
+  try {
+    ({ stdout } = await execFileP('git', ['-C', ordner, 'ls-files', '-s', '-z', '--full-name', ':/'], { env, maxBuffer: 256 * 1024 * 1024 }))
+  } catch (err) {
+    // Außerhalb eines Repositorys gibt es keine Submodule; der eigentliche Aufruf meldet es.
+    if (await istRepo(ordner, env)) throw err
+    return
+  }
+  const links = stdout.split('\0').filter((z) => z.startsWith('160000 ')).map((z) => z.slice(z.indexOf('\t') + 1))
+  if (!links.length) return
+  const { stdout: oben } = await execFileP('git', ['-C', ordner, 'rev-parse', '--show-toplevel'], { env })
+  const wurzel = oben.replace(/\n$/, '')
+  const gitOrdner = (wo: string): Promise<string> => execFileP('git', ['-C', wo, 'rev-parse', '--absolute-git-dir'], { env }).then((r) => r.stdout)
+  const hier = await gitOrdner(ordner)
+  for (const link of links) {
+    const sub = path.join(wurzel, link)
+    // Nicht ausgecheckt: Dort läge kein eigenes Repository, und git sieht nicht hinein.
+    // Verglichen wird der Git-Ordner: Den Arbeitsordner kann das Submodul mit `core.worktree` fälschen.
+    const dort = await gitOrdner(sub).catch(() => '')
+    if (!dort || dort === hier) continue
+    const fund = (await projektEintraege(sub)).find((e) => ersatz(e).length)
+    if (fund) throw new Error(`Das Submodul ${link} nennt in seiner git-Konfiguration ein eigenes Programm (${fund.schluessel}). git läuft dort nicht.`)
+    await pruefeSubmodule(sub, env, tiefe + 1)
+  }
+}
+
+async function istRepo(ordner: string, env: NodeJS.ProcessEnv): Promise<boolean> {
+  try { await execFileP('git', ['-C', ordner, 'rev-parse', '--git-dir'], { env }); return true } catch { return false }
+}
+
+/** Argumente mit `--no-ext-diff --no-textconv` hinter dem Unterbefehl, wo es ihn betrifft. */
+export function gitSafeArgs(args: readonly string[]): string[] {
+  const i = unterbefehl(args)
   if (!MIT_VERGLEICH.has(args[i] ?? '')) return [...args]
   return [...args.slice(0, i + 1), '--no-ext-diff', '--no-textconv', ...args.slice(i + 1)]
+}
+
+/** Argumente und Umgebung für `git <args>` in `projekt`. Wirft, wenn sich der Aufruf nicht absichern lässt. */
+export async function gitSafe(projekt: string, args: readonly string[]): Promise<{ args: string[]; env: NodeJS.ProcessEnv }> {
+  const env = mitWerten(grundumgebung(), [...FEST, ...(await projektEintraege(projekt)).flatMap(ersatz)])
+  if (SIEHT_IN_SUBMODULE.has(args[unterbefehl(args)] ?? '')) await pruefeSubmodule(projekt, env)
+  return { args: gitSafeArgs(args), env }
 }

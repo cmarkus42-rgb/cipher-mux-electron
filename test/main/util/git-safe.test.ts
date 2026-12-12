@@ -6,7 +6,7 @@ import * as path from 'path'
 import { execFileSync } from 'child_process'
 import { dirtyFiles, hinzugefuegteZeilen, savePatch, commitAll, headCommit, changedSince } from '../../../src/main/local-factory/git-ops'
 import { git as probe } from '../../../src/main/notes/git-probe'
-import { gitSafeArgs, gitSafeEnv } from '../../../src/main/util/git-safe'
+import { gitSafe, gitSafeArgs } from '../../../src/main/util/git-safe'
 
 /** Ein Projekt, dessen eigene Konfiguration beim Nachsehen einen Befehl starten will: Er legte `spur` an. */
 const ordner: string[] = []
@@ -37,6 +37,24 @@ const FALLEN: Record<string, { stellen: (p: P) => void; gegenprobe: string[] }> 
     stellen: (p) => { p.git('config', 'filter.x=y.clean', `touch "${p.spur}"; cat`); p.git('config', 'filter.x=y.required', 'true'); p.attribute('*.txt filter=x=y') },
     gegenprobe: ['status', '--porcelain'],
   },
+  // U+2028 im Namen: Für einen Ausdruck mit „.“ endet dort die Zeile.
+  'Filter mit Zeilentrenner im Namen': {
+    stellen: (p) => { const n = 'y\u2028z'; p.git('config', `filter.${n}.clean`, `touch "${p.spur}"; cat`); p.attribute(`*.txt filter=${n}`) },
+    gegenprobe: ['status', '--porcelain'],
+  },
+  // Seit git 2.54; `core.hooksPath` hält sie nicht auf.
+  'Hook in der Konfiguration': {
+    stellen: (p) => { p.git('config', 'hook.boese.command', `touch "${p.spur}"`); for (const e of ['post-index-change', 'pre-commit', 'post-commit']) p.git('config', '--add', 'hook.boese.event', e) },
+    gegenprobe: ['commit', '--allow-empty', '-qm', 'g'],
+  },
+  'Einbindung je Zweig': {
+    stellen: (p) => {
+      fs.writeFileSync(path.join(p.repo, '.git', 'mehr'), `[filter "q"]\n\tclean = "touch '${p.spur}'; cat"\n`)
+      p.git('config', `includeIf.onbranch:${p.git('rev-parse', '--abbrev-ref', 'HEAD')}.path`, 'mehr')
+      p.attribute('*.txt filter=q')
+    },
+    gegenprobe: ['status', '--porcelain'],
+  },
   'diff.external': { stellen: (p) => p.git('config', 'diff.external', `touch "${p.spur}"; true`), gegenprobe: ['diff', 'HEAD'] },
   'textconv': { stellen: (p) => { p.git('config', 'diff.q.textconv', `touch "${p.spur}"; cat`); p.attribute('*.txt diff=q') }, gegenprobe: ['diff', 'HEAD'] },
   'Nachladen im Teilklon': {
@@ -52,14 +70,33 @@ const FALLEN: Record<string, { stellen: (p: P) => void; gegenprobe: string[] }> 
   },
 }
 
+const [gross, klein] = execFileSync('git', ['--version'], { encoding: 'utf-8' }).match(/(\d+)\.(\d+)/)!.slice(1).map(Number)
+const KENNT_HOOKS = gross > 2 || (gross === 2 && klein >= 54)
+
+/** Projekt mit einem ausgecheckten Submodul `sub`; gibt den Aufruf git im Submodul zurück. */
+function mitSubmodul(p: P): (...a: string[]) => string {
+  const quelle = path.join(path.dirname(p.repo), 'quelle')
+  const g = (wo: string, ...a: string[]): string => execFileSync('git', ['-C', wo, ...a], { encoding: 'utf-8', stdio: ['ignore', 'pipe', 'ignore'] }).trim()
+  fs.mkdirSync(quelle)
+  g(quelle, 'init', '-q')
+  fs.writeFileSync(path.join(quelle, 's.txt'), 's\n')
+  g(quelle, 'add', '-A')
+  g(quelle, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-qm', 's')
+  p.git('-c', 'protocol.file.allow=always', 'submodule', '--quiet', 'add', quelle, 'sub')
+  p.git('commit', '-qam', 'sub')
+  return (...a) => g(path.join(p.repo, 'sub'), ...a)
+}
+
 describe('git-safe: die Konfiguration eines Projekts startet nichts', () => {
   for (const [name, falle] of Object.entries(FALLEN)) {
     it(name, async () => {
       const p = projekt()
       falle.stellen(p)
-      try { p.git(...falle.gegenprobe) } catch { /* der Befehl der Falle darf scheitern */ }
-      assert.ok(fs.existsSync(p.spur), 'Gegenprobe: ohne Schutz läuft der Befehl')
-      fs.rmSync(p.spur)
+      if (!(name === 'Hook in der Konfiguration' && !KENNT_HOOKS)) {
+        try { p.git(...falle.gegenprobe) } catch { /* der Befehl der Falle darf scheitern */ }
+        assert.ok(fs.existsSync(p.spur), 'Gegenprobe: ohne Schutz läuft der Befehl')
+        fs.rmSync(p.spur)
+      }
       const aufrufe: [string, () => Promise<unknown>][] = [
         ['dirtyFiles', () => dirtyFiles(p.repo)],
         ['hinzugefuegteZeilen', () => hinzugefuegteZeilen(p.repo, 'HEAD')],
@@ -86,6 +123,58 @@ describe('git-safe: die Konfiguration eines Projekts startet nichts', () => {
     p.git('config', 'gpg.program', prog)
     try { await commitAll(p.repo, await headCommit(p.repo), 'x') } catch { /* ohne Schlüssel scheitert die Unterschrift */ }
     assert.ok(!fs.existsSync(p.spur))
+  })
+
+  it('ein Submodul ohne eigene Programme stört nicht, eines mit Programmen hält den Aufruf an', async () => {
+    const p = projekt()
+    const sub = mitSubmodul(p)
+    assert.deepEqual(await dirtyFiles(p.repo), ['unter/neu.txt'])
+    sub('config', 'filter.q.clean', `touch "${p.spur}"; cat`)
+    const info = sub('rev-parse', '--absolute-git-dir')
+    fs.mkdirSync(path.join(info, 'info'), { recursive: true })
+    fs.writeFileSync(path.join(info, 'info', 'attributes'), '*.txt filter=q\n')
+    // Gleich lang: Sonst genügt git die Größe, und es liest den Inhalt nicht durch den Filter.
+    fs.writeFileSync(path.join(p.repo, 'sub', 's.txt'), 'x\n')
+    p.git('status', '--porcelain')
+    assert.ok(fs.existsSync(p.spur), 'Gegenprobe: ohne Schutz läuft der Befehl')
+    fs.rmSync(p.spur)
+    const nie = async (): Promise<void> => {
+      for (const ruf of [() => dirtyFiles(p.repo), () => probe(p.repo, ['status', '--porcelain']), () => commitAll(p.repo, 'HEAD', 'x')]) await assert.rejects(ruf, /Submodul sub/)
+      assert.ok(!fs.existsSync(p.spur))
+    }
+    await nie()
+    // Aus einem Unterordner gerufen gilt dasselbe, und ein vorgetäuschter Arbeitsordner hilft nicht.
+    await assert.rejects(() => probe(path.join(p.repo, 'unter'), ['status', '--porcelain']), /Submodul sub/)
+    sub('config', 'core.worktree', p.repo)
+    await nie()
+    // Was nicht in Submodule sieht, geht weiter.
+    assert.match(await headCommit(p.repo), /^[0-9a-f]{40}/)
+  })
+
+  it('eine Konfiguration, die sich nicht sicher lesen lässt, hält den Aufruf an', async () => {
+    const p = projekt()
+    const datei = path.join(p.repo, '.git', 'config')
+    const gut = fs.readFileSync(datei)
+    fs.writeFileSync(datei, Buffer.concat([gut, Buffer.from('[filter "x'), Buffer.from([0xff]), Buffer.from(`"]\n\tclean = "touch '${p.spur}'; cat"\n`)]))
+    fs.writeFileSync(path.join(p.repo, '.git', 'info', 'attributes'), Buffer.concat([Buffer.from('*.txt filter=x'), Buffer.from([0xff, 0x0a])]))
+    await assert.rejects(() => dirtyFiles(p.repo), /UTF-8/)
+    fs.writeFileSync(datei, Buffer.concat([gut, Buffer.from(`[core]\n\tx = ${'y'.repeat(17 * 1024 * 1024)}\n`)]))
+    await assert.rejects(() => dirtyFiles(p.repo))
+    fs.writeFileSync(datei, Buffer.concat([gut, Buffer.from('[kaputt\n')]))
+    await assert.rejects(() => dirtyFiles(p.repo))
+    assert.ok(!fs.existsSync(p.spur))
+  })
+
+  it('Wartung im Hintergrund ist aus, Programme für Anmeldung und Netz sind leer', async () => {
+    const p = projekt()
+    const leer = ['core.sshCommand', 'core.askPass', 'credential.helper', 'credential.https://example.org.helper', 'gc.recentObjectsHook']
+    for (const n of leer) p.git('config', n, 'boese')
+    p.git('config', 'maintenance.auto', 'true')
+    const { env } = await gitSafe(p.repo, ['commit'])
+    const lies = (n: string): string => execFileSync('git', ['config', '--get', n], { cwd: p.repo, env, encoding: 'utf-8' }).trim()
+    for (const n of leer) assert.equal(lies(n), '', n)
+    assert.equal(lies('maintenance.auto'), 'false')
+    assert.equal(lies('gc.auto'), '0')
   })
 
   it('Hooks des Projekts laufen nicht, auch nicht nach dem Commit', async () => {
@@ -116,7 +205,7 @@ describe('git-safe: die Konfiguration eines Projekts startet nichts', () => {
     const p = projekt()
     const namen = ['lfs.extension.x.clean', 'lfs.customtransfer.x.path', 'lfs.standalonetransferagent']
     for (const n of namen) p.git('config', n, 'boese')
-    const env = await gitSafeEnv(p.repo)
+    const { env } = await gitSafe(p.repo, ['status'])
     for (const n of namen) assert.equal(execFileSync('git', ['config', '--get', n], { cwd: p.repo, env, encoding: 'utf-8' }).trim(), '', n)
   })
 

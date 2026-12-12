@@ -11,7 +11,7 @@
  */
 import { execFile } from 'child_process'
 import { promisify } from 'util'
-import { gitSafeArgs, gitSafeEnv } from '../util/git-safe'
+import { gitSafe } from '../util/git-safe'
 
 const run = promisify(execFile)
 
@@ -37,9 +37,10 @@ export function isCommitHash(value: string | null | undefined): value is string 
 
 /** Run a git command in a repository. Throws on failure. Programs named in the repository's config never run. */
 export async function git(repoPath: string, args: string[]): Promise<string> {
-  const { stdout } = await run('git', ['-C', repoPath, ...gitSafeArgs(args)], {
+  const g = await gitSafe(repoPath, args)
+  const { stdout } = await run('git', ['-C', repoPath, ...g.args], {
     maxBuffer: 4 * 1024 * 1024,
-    env: await gitSafeEnv(repoPath),
+    env: g.env,
   })
   return stdout
 }
